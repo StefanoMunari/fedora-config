@@ -83,7 +83,7 @@ NEXT=$((CURRENT_ARG + SKIP))
 # ----------------------------------------------------------------------
 
 if [[ "$CURRENT" != "$CURRENT_ARG" ]]; then
-    die "La versione specificata ($CURRENT_ARG) non corrisponde alla "
+    die "La versione specificata ($CURRENT_ARG) non corrisponde alla" \
         "versione Fedora installata ($CURRENT)."
 fi
 
@@ -109,7 +109,22 @@ sudo dnf check
 
 info "Controllo aggiornamenti disponibili"
 
-sudo dnf upgrade --refresh --assumeno
+# dnf5 exits 1 with --assumeno when a transaction is pending.
+sudo dnf upgrade --refresh --assumeno || true
+
+info "Controllo disponibilita' Fedora $NEXT"
+
+# Repos for rawhide/branched also resolve, so ask Bodhi: only
+# "current" means a released stable version.
+STATE="$(curl -fsS --max-time 20 \
+    "https://bodhi.fedoraproject.org/releases/F$NEXT" |
+    python3 -c 'import sys, json; print(json.load(sys.stdin)["state"])')" ||
+    die "Impossibile interrogare Bodhi per Fedora $NEXT."
+
+[[ "$STATE" == "current" ]] ||
+    die "Fedora $NEXT non e' una release stabile (stato Bodhi: $STATE)."
+
+echo "Fedora $NEXT: $STATE"
 
 # ----------------------------------------------------------------------
 # Repository
@@ -192,7 +207,7 @@ BACKUP_DIR="$HOME/fedora-upgrade-backup-${CURRENT}-to-${NEXT}-$(date +%Y%m%d-%H%
 
 info "Backup configurazione"
 
-mkdir -p "$BACKUP_DIR"
+mkdir -p -m 700 "$BACKUP_DIR"
 
 echo "Backup:"
 echo "  $BACKUP_DIR"
@@ -238,11 +253,13 @@ sudo cp -a \
 
 info "Backup /etc"
 
-sudo tar -czf \
+# The archive contains secrets (/etc/shadow, ssh host keys): keep it
+# root-owned and mode 600. tar exit 1 = "file changed while reading".
+sudo tar --warning=no-file-changed -czf \
     "$BACKUP_DIR/etc.tar.gz" \
-    /etc
+    /etc || (( $? == 1 )) || die "Backup /etc fallito."
 
-sudo chown "$USER:$USER" \
+sudo chmod 600 \
     "$BACKUP_DIR/etc.tar.gz"
 
 ls -lh "$BACKUP_DIR/etc.tar.gz"
@@ -255,7 +272,9 @@ ls -lh "$BACKUP_DIR/etc.tar.gz"
 
 info "Repository Git nella HOME"
 
+# -xdev: do not descend into FUSE/network mounts (e.g. rclone).
 find "$HOME" \
+    -xdev \
     -type d \
     -name .git \
     -prune \
@@ -290,9 +309,8 @@ echo
 echo "Verrà invece:"
 echo
 echo "  1. aggiornata Fedora $CURRENT"
-echo "  2. installato dnf-plugin-system-upgrade"
-echo "  3. scaricato l'upgrade verso Fedora $NEXT"
-echo "  4. lasciato a te il reboot"
+echo "  2. scaricato l'upgrade verso Fedora $NEXT"
+echo "  3. lasciato a te il reboot"
 echo
 
 pause
@@ -312,15 +330,6 @@ sudo dnf upgrade --refresh
 info "Verifica post-update"
 
 sudo dnf check
-
-# ----------------------------------------------------------------------
-# Plugin system-upgrade
-# ----------------------------------------------------------------------
-
-info "Installazione dnf-plugin-system-upgrade"
-
-sudo dnf install -y \
-    dnf-plugin-system-upgrade
 
 # ----------------------------------------------------------------------
 # Download upgrade
@@ -368,6 +377,10 @@ echo "    cat /etc/fedora-release"
 echo "    uname -r"
 echo "    sudo dnf check"
 echo "    sudo dnf upgrade --refresh"
+echo "    sudo dnf system-upgrade clean"
+echo "    sudo dnf install -y rpmconf remove-retired-packages"
+echo "    sudo rpmconf -a"
+echo "    remove-retired-packages $CURRENT"
 echo
 
 echo "Se tutto è OK, per il prossimo upgrade:"
