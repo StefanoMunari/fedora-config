@@ -187,6 +187,65 @@ rpm -qa | grep '^kernel' | sort || true
 echo
 
 # ----------------------------------------------------------------------
+# Kernel custom (make install, non gestiti da RPM)
+#
+# dnf non li tocca (installonly_limit conta solo pacchetti RPM), ma:
+#   - l'upgrade offline deve girare su un kernel Fedora;
+#   - /boot deve avere spazio per i nuovi kernel Fedora;
+#   - si salva una copia completa per poterli ripristinare.
+# ----------------------------------------------------------------------
+
+info "Kernel custom"
+
+rpm_kernel() {
+    rpm -qf "/usr/lib/modules/$1/vmlinuz" &>/dev/null
+}
+
+CUSTOM_KERNELS=()
+for f in /boot/vmlinuz-*; do
+    v="${f#/boot/vmlinuz-}"
+    [[ "$v" == 0-rescue-* ]] && continue
+    rpm_kernel "$v" || CUSTOM_KERNELS+=("$v")
+done
+
+if (( ${#CUSTOM_KERNELS[@]} )); then
+    printf '  %s\n' "${CUSTOM_KERNELS[@]}"
+else
+    echo "Nessun kernel custom."
+fi
+
+rpm_kernel "$(uname -r)" ||
+    die "Kernel attivo $(uname -r) non Fedora. Riavvia su un kernel" \
+        "Fedora prima dell'upgrade."
+
+DEFAULT_KERNEL="$(sudo grubby --default-kernel)"
+DEFAULT_VER="${DEFAULT_KERNEL#/boot/vmlinuz-}"
+echo "Kernel di default GRUB: $DEFAULT_VER"
+
+rpm_kernel "$DEFAULT_VER" ||
+    die "Il default GRUB e' un kernel custom: l'upgrade offline partirebbe" \
+        "su quello. Esegui: sudo grubby --set-default" \
+        "/boot/vmlinuz-$(uname -r)"
+
+# Space in /boot: one new F$CURRENT kernel from the pre-upgrade update,
+# one F$NEXT kernel. With installonly_limit <= 2 the oldest one is
+# erased before the new initramfs is generated, so one slot suffices.
+KSIZE="$(du -cb "/boot/vmlinuz-$(uname -r)" \
+    "/boot/initramfs-$(uname -r).img" | tail -1 | cut -f1)"
+LIMIT="$(dnf --dump-main-config 2>/dev/null |
+    awk -F' = ' '$1 == "installonly_limit" { print $2 }')"
+SLOTS=2
+[[ "${LIMIT:-3}" -le 2 ]] && SLOTS=1
+NEED=$(( KSIZE * SLOTS + 50 * 1024 * 1024 ))
+FREE="$(df -B1 --output=avail /boot | tail -1 | tr -d ' ')"
+
+echo "Spazio /boot: libero $((FREE >> 20)) MiB, richiesto $((NEED >> 20)) MiB"
+
+(( FREE >= NEED )) ||
+    die "Spazio insufficiente in /boot. Opzioni: installonly_limit=2 in" \
+        "/etc/dnf/dnf.conf, oppure rimuovere l'immagine rescue."
+
+# ----------------------------------------------------------------------
 # Spazio disco
 # ----------------------------------------------------------------------
 
@@ -263,6 +322,28 @@ sudo chmod 600 \
     "$BACKUP_DIR/etc.tar.gz"
 
 ls -lh "$BACKUP_DIR/etc.tar.gz"
+
+# ----------------------------------------------------------------------
+# Backup kernel custom
+# ----------------------------------------------------------------------
+
+for v in "${CUSTOM_KERNELS[@]}"; do
+    info "Backup kernel custom $v"
+
+    paths=()
+    for p in "/boot/vmlinuz-$v" "/boot/initramfs-$v.img" \
+             "/boot/System.map-$v" "/boot/config-$v" \
+             "/usr/lib/modules/$v"; do
+        sudo test -e "$p" && paths+=("$p")
+    done
+    while IFS= read -r p; do
+        paths+=("$p")
+    done < <(sudo find /boot/loader/entries -name "*-$v.conf")
+
+    sudo tar -czf "$BACKUP_DIR/kernel-$v.tar.gz" "${paths[@]}"
+    sudo chmod 600 "$BACKUP_DIR/kernel-$v.tar.gz"
+    ls -lh "$BACKUP_DIR/kernel-$v.tar.gz"
+done
 
 # ----------------------------------------------------------------------
 # Repository Git
@@ -382,6 +463,16 @@ echo "    sudo dnf install -y rpmconf remove-retired-packages"
 echo "    sudo rpmconf -a"
 echo "    remove-retired-packages $CURRENT"
 echo
+
+for v in "${CUSTOM_KERNELS[@]}"; do
+    echo "Kernel custom $v (initramfs ricostruito con dracut F$NEXT):"
+    echo
+    echo "    sudo dracut --force --kver '$v'"
+    echo "    sudo grubby --info '/boot/vmlinuz-$v'"
+    echo "    # ripristino: sudo tar -xzf" \
+        "'$BACKUP_DIR/kernel-$v.tar.gz' -C /"
+    echo
+done
 
 echo "Se tutto è OK, per il prossimo upgrade:"
 echo
