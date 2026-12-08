@@ -227,15 +227,28 @@ rpm_kernel "$DEFAULT_VER" ||
         "su quello. Esegui: sudo grubby --set-default" \
         "/boot/vmlinuz-$(uname -r)"
 
-# Space in /boot: one new F$CURRENT kernel from the pre-upgrade update,
-# one F$NEXT kernel. With installonly_limit <= 2 the oldest one is
-# erased before the new initramfs is generated, so one slot suffices.
+# Space in /boot. New Fedora kernels: one for F$NEXT, plus one if the
+# pre-upgrade update brings a newer F$CURRENT kernel. Once
+# installonly_limit is reached the oldest kernel is erased before the
+# new initramfs is generated, so only kernels filling free slots need
+# room. Keep at least one slot as safety margin.
 KSIZE="$(du -cb "/boot/vmlinuz-$(uname -r)" \
     "/boot/initramfs-$(uname -r).img" | tail -1 | cut -f1)"
 LIMIT="$(dnf --dump-main-config 2>/dev/null |
     awk -F' = ' '$1 == "installonly_limit" { print $2 }')"
-SLOTS=2
-[[ "${LIMIT:-3}" -le 2 ]] && SLOTS=1
+LIMIT="${LIMIT:-3}"
+INSTALLED="$(rpm -q kernel-core | wc -l)"
+
+rc=0
+sudo dnf -q check-upgrade kernel-core &>/dev/null || rc=$?
+NEW=1
+(( rc == 100 )) && NEW=2
+
+SLOTS=$(( LIMIT - INSTALLED ))
+(( SLOTS > NEW )) && SLOTS=$NEW
+(( SLOTS < 1 )) && SLOTS=1
+
+echo "Kernel Fedora: installati $INSTALLED, limite $LIMIT, nuovi $NEW"
 NEED=$(( KSIZE * SLOTS + 50 * 1024 * 1024 ))
 FREE="$(df -B1 --output=avail /boot | tail -1 | tr -d ' ')"
 
